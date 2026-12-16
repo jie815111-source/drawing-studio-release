@@ -995,7 +995,18 @@ async def upscale_status():
     state['jobs'] = [job for job in jobs if job['status'] in ('running', 'queued')]
     state['jobs'].extend([job for job in jobs if job['status'] not in ('running', 'queued')][:30])
     state['idle_minutes'] = upscale_runtime.handle.get('idle_minutes', 30)
+    state['config'] = dict(upscale_runtime.config)
+    state['mode'] = upscale_runtime.handle.get('mode') or upscale_runtime.config.get('mode')
+    state['job_count'] = len(jobs)
     return state
+
+
+@app.patch('/api/upscale/config')
+async def upscale_config(request: Request):
+    try:
+        return {'ok': True, 'config': upscale_runtime.update_config(await request.json())}
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
 
 
 @app.get('/api/upscale/gpus')
@@ -1005,27 +1016,36 @@ async def upscale_gpus(account_id: str):
 
 @app.post('/api/upscale/start', status_code=202)
 async def upscale_start(request: Request):
-    from .runtime import GPU_VRAM_GB
     body = await request.json()
-    gpu = body.get('gpu', 'T4')
-    account = body.get('account_id')
-    idle = body.get('idle_minutes', 30)
-    if not isinstance(gpu, str) or gpu not in GPU_VRAM_GB or idle not in (10, 30, 60, 120):
-        raise HTTPException(400, '请检查 GPU 和空闲关机时间')
     try:
-        accepted = upscale_runtime.reserve_start(gpu, account_id=account, auto_retry=False)
+        config = upscale_runtime.update_config(body or {})
+        account = config.get('account_id') or None
+        accepted = upscale_runtime.reserve_start(
+            config['gpu'], config['mode'], account_id=account,
+            gpu_strategy=config['gpu_strategy'], fallback_gpus=config['fallback_gpus'],
+            auto_retry=config['auto_retry'], high_ram=config['high_ram'],
+        )
     except ValueError as exc:
         raise HTTPException(400, str(exc)) from None
     except RuntimeError as exc:
         raise HTTPException(409, str(exc)) from None
-    upscale_runtime._save(idle_minutes=idle)
-    spawn(upscale_runtime.start(gpu, reserved=True, account_id=account, auto_retry=False))
+    upscale_runtime._save(idle_minutes=config['idle_minutes'])
+    spawn(upscale_runtime.start(
+        config['gpu'], config['mode'], reserved=True, account_id=account,
+        gpu_strategy=config['gpu_strategy'], fallback_gpus=config['fallback_gpus'],
+        auto_retry=config['auto_retry'], high_ram=config['high_ram'],
+    ))
     return accepted
 
 
 @app.post('/api/upscale/stop')
 async def upscale_stop():
     return await upscale_runtime.stop(reason='手动关闭超分机器')
+
+
+@app.post('/api/upscale/reset')
+async def upscale_reset():
+    return await upscale_runtime.reset()
 
 
 @app.post('/api/upscale/jobs', status_code=202)

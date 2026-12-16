@@ -2311,7 +2311,8 @@ progress.progress-paused::-moz-progress-bar { background: var(--warn); }
 }
 
 
-.video-upscale { display: grid; gap: 16px; grid-template-columns: repeat(auto-fit, minmax(min(100%, 360px), 1fr)); align-items: start; }
+.video-upscale.machine-layout { align-items: start; }
+.video-upscale .stack { display: grid; gap: 16px; }
 .video-upscale video { width: 100%; max-height: 52vh; background: #111; border-radius: 10px; }
 .video-upscale .section { min-width: 0; overflow-wrap: anywhere; }
 .title-right:has(.upscale-entry) { flex-wrap: wrap; }

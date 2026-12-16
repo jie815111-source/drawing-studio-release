@@ -8,7 +8,23 @@ import time
 import uuid
 from pathlib import Path
 
-from .runtime import Runtime, AdapterError, ROOT
+from .runtime import Runtime, AdapterError, ROOT, GPU_VRAM_GB
+
+MODELS = ("realesr-animevideov3", "realesrgan-x4plus", "realesrgan-x4plus-anime")
+DEFAULT_CONFIG = {
+    "account_id": "",
+    "gpu": "T4",
+    "mode": "temporary",
+    "idle_minutes": 30,
+    "gpu_strategy": "single",
+    "fallback_gpus": ["L4", "V100", "T4"],
+    "auto_retry": False,
+    "high_ram": False,
+    "model": MODELS[0],
+    "scale": 2,
+    "tile": 128,
+    "target_short": 0,
+}
 
 log = logging.getLogger(__name__)
 
@@ -27,6 +43,8 @@ print('DRAWING_HEALTH:'+json.dumps({
     def __init__(self, settings, db, gallery, drive, data_dir, **kwargs):
         super().__init__(settings, scope="upscale", **kwargs)
         self.db, self.gallery, self.drive, self.data_dir = db, gallery, drive, data_dir
+        self.config_path = Path(data_dir) / "upscale_config.json"
+        self.config = self._load_config()
         self.worker = None
         self.current = None
         self.closing = False
@@ -195,7 +213,65 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
         finally:
             self.closing = False
 
+    async def reset(self):
+        try:
+            await self.shutdown_jobs()
+            return await super().reset()
+        finally:
+            self.closing = False
+
     async def idle_tick(self):
+        if self.handle.get("mode") == "persistent":
+            return
         if self.handle.get("state") == "ready" and not self.closing and (not self.worker or self.worker.done()):
             if time.time() - self.last_activity >= 60 * self.handle.get("idle_minutes", 30):
                 await self.stop(trigger="idle_watchdog", require_ready=True)
+
+    def _load_config(self):
+        config = dict(DEFAULT_CONFIG)
+        if self.config_path.is_file():
+            try:
+                saved = json.loads(self.config_path.read_text())
+            except (OSError, json.JSONDecodeError):
+                saved = {}
+            if isinstance(saved, dict):
+                config.update({key: saved[key] for key in DEFAULT_CONFIG if key in saved})
+        return config
+
+    def update_config(self, body):
+        if not isinstance(body, dict):
+            raise ValueError("配置格式无效")
+        config = dict(self.config)
+        config.update({key: body[key] for key in DEFAULT_CONFIG if key in body})
+        gpu = str(config.get("gpu") or "").upper()
+        if gpu not in GPU_VRAM_GB:
+            raise ValueError("超分需要支持 Vulkan 的 GPU")
+        if config.get("mode") not in ("temporary", "persistent"):
+            raise ValueError("运行模式无效")
+        idle = config.get("idle_minutes")
+        if type(idle) is not int or not 1 <= idle <= 1440:
+            raise ValueError("空闲关机时间须为 1 到 1440 分钟")
+        if config.get("gpu_strategy") not in ("single", "fallback"):
+            raise ValueError("抢卡策略无效")
+        fallback = config.get("fallback_gpus")
+        if not isinstance(fallback, list) or any(str(item).upper() not in GPU_VRAM_GB for item in fallback):
+            raise ValueError("候选 GPU 无效")
+        if config.get("model") not in MODELS:
+            raise ValueError("超分模型无效")
+        scale = config.get("scale")
+        if type(scale) is not int or scale not in (2, 3, 4) or (config["model"] != MODELS[0] and scale != 4):
+            raise ValueError("放大倍率无效")
+        if config.get("tile") not in (64, 128, 256, 512):
+            raise ValueError("分块大小无效")
+        if config.get("target_short") not in (0, 1080, 1440, 2160, 4320):
+            raise ValueError("目标分辨率无效")
+        config.update(
+            gpu=gpu,
+            fallback_gpus=[str(item).upper() for item in fallback],
+            auto_retry=bool(config.get("auto_retry")),
+            high_ram=bool(config.get("high_ram")),
+            account_id=str(config.get("account_id") or ""),
+        )
+        self.config = config
+        self.config_path.write_text(json.dumps(config, ensure_ascii=False, indent=2))
+        return dict(config)
