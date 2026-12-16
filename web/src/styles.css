@@ -2326,3 +2326,7 @@ progress.progress-paused::-moz-progress-bar { background: var(--warn); }
   line-height: 1.6;
 }
 .video-upscale .upscale-model-info small { font-size: 12px; }
+.video-upscale .upscale-stop-result { font-size: 13px; line-height: 1.6; }
+.video-upscale .upscale-stop-result.ok, .video-upscale .logs .ok { color: #1f8a4c; }
+.video-upscale .upscale-stop-result.bad, .video-upscale .logs .bad { color: #c2413b; }
+.video-upscale .logs { max-height: 320px; }

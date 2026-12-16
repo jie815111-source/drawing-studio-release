@@ -34,7 +34,7 @@ function recommendTile(gpu) {
 }
 
 const gpuHints = {
-  T4: '16 GB · 视频超分首选，Vulkan 兼容最好',
+  T4: '16 GB · 视频超分首选',
   L4: '24 GB · 适合 4× 和较大分块',
   V100: '16 GB · 可用，优先选 T4 或 L4',
   A100: '40 GB · 余量充足，费用更高',
@@ -64,6 +64,21 @@ function formatUptime(seconds) {
   const hours = Math.floor(value / 3600);
   const minutes = Math.floor((value % 3600) / 60);
   return hours > 0 ? `${hours} 小时 ${minutes} 分钟` : `${minutes} 分钟 ${value % 60} 秒`;
+}
+
+function upscaleStopResult(runtime, logs) {
+  const state = runtime?.state;
+  if (runtime?.endpoint || ['allocating', 'waiting_for_capacity', 'bootstrapping', 'ready', 'stopping', 'error', 'disconnected', 'allocation_unknown'].includes(state)) {
+    if (state === 'stopping') return { tone: '', text: '正在关闭超分机器。看到“已确认释放”才算关闭成功。' };
+    return { tone: 'bad', text: '超分机器还没有确认关闭。' };
+  }
+  for (let index = logs.length - 1; index >= 0; index -= 1) {
+    const message = typeof logs[index] === 'string' ? logs[index] : (logs[index].message || '');
+    if (/关闭未成功|关闭失败/.test(message)) return { tone: 'bad', text: '最近一次关闭没有成功，机器可能仍在运行。' };
+    if (message.includes('已确认释放')) return { tone: 'ok', text: '最近一次关闭已确认，Colab 已释放超分机器。' };
+    if (/已停止运行时|已确认无活跃实例|已完成状态复位/.test(message)) return { tone: 'ok', text: '最近一次关闭已完成，当时没有需要释放的超分机器。' };
+  }
+  return { tone: '', text: '还没有关机记录。' };
 }
 
 export default function VideoUpscale({ active, settings, navigate, openSettings }) {
@@ -110,6 +125,9 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
   const locked = occupied && !unknown;
   const tileGpu = runtime?.actual_gpu || config.gpu;
   const suggestedTile = recommendTile(tileGpu);
+  const backendLabel = runtime?.upscale_backend === 'vulkan' ? 'Vulkan' : runtime?.upscale_backend === 'cuda' ? 'CUDA' : 'Vulkan 优先';
+  const logs = runtime?.logs || [];
+  const stopResult = upscaleStopResult(runtime, logs);
 
   function update(changes) {
     setConfig(current => ({ ...current, ...changes }));
@@ -259,7 +277,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
           <div className="row between wrap" style={{ gap: 8 }}>
             <div className="row wrap" style={{ gap: 8 }}>
               <Status state={runtime?.state || 'off'} />
-              <span className="pill tone-muted">Real-ESRGAN · Vulkan</span>
+              <span className="pill tone-muted">Real-ESRGAN · {backendLabel}</span>
               {shared && <span className="cu-compare-pill">同号多开 · 已独立分账</span>}
             </div>
             <Button className="mini-btn" disabled={busy === 'refresh' || IS_DEMO} onClick={refresh}>
@@ -273,7 +291,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
               · {runtime?.actual_gpu || runtime?.gpu || config.gpu}
             </span>
           </h2>
-          <p className="muted">{runtime?.message || (ready ? '视频超分已就绪' : '超分机器未启动。开机后会安装 Real-ESRGAN，并检查 Vulkan。')}</p>
+          <p className="muted">{runtime?.message || (ready ? '视频超分已就绪' : '超分机器未启动。开机后先检查 Vulkan，不可用时改用 CUDA。')}</p>
           {waiting && (
             <div className="waiting-banner" role="status">
               <div className="row between wrap" style={{ gap: 8 }}>
@@ -354,7 +372,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
               ))}
             </select>
           </Field>
-          <Field label="GPU 型号" hint="视频超分依赖 Vulkan，CPU 无法处理">
+          <Field label="GPU 型号" hint="开机后先检查 Vulkan，不支持时改用 CUDA">
             <select value={config.gpu} disabled={locked || !!busy} onChange={e => {
               const gpu = e.target.value;
               update(tileManual ? { gpu } : { gpu, tile: recommendTile(gpu) });
@@ -444,7 +462,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
             }} />}
           </div>
         </Section>
-        <Section title="Real-ESRGAN · Vulkan">
+        <Section title={`Real-ESRGAN · ${backendLabel}`}>
           <div className="stack">
             <Field label="超分模型">
               <select disabled={!!busy} value={config.model} onChange={e => update({
@@ -537,6 +555,23 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
                 <ErrorBox error={job.error} />
               </article>
             ))}
+          </div>
+        </Section>
+
+        <Section title="运行日志">
+          <div className="stack">
+            <div className={`upscale-stop-result ${stopResult.tone}`} role="status">{stopResult.text}</div>
+            <div className="logs">
+              {logs.length ? logs.slice().reverse().map((item, index) => {
+                const message = typeof item === 'string' ? item : (item.message || item.text || '');
+                const tone = /关闭未成功|关闭失败/.test(message) ? 'bad' : /已确认释放|已停止运行时|已确认无活跃实例/.test(message) ? 'ok' : '';
+                return (
+                  <div key={`${item.time || index}-${index}`} className={tone}>
+                    {item.time ? new Date(Number(item.time) * 1000).toLocaleString('zh-CN') + ' · ' : ''}{message}
+                  </div>
+                );
+              }) : <p>暂无运行日志。开机和关机后会留在这里。</p>}
+            </div>
           </div>
         </Section>
       </div>

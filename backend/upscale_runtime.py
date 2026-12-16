@@ -8,7 +8,7 @@ import time
 import uuid
 from pathlib import Path
 
-from .runtime import Runtime, AdapterError, ROOT, GPU_VRAM_GB
+from .runtime import Runtime, AdapterError, ROOT, GPU_VRAM_GB, private_json
 
 MODELS = ("realesr-animevideov3", "realesrgan-x4plus", "realesrgan-x4plus-anime")
 DEFAULT_CONFIG = {
@@ -49,18 +49,61 @@ print('DRAWING_HEALTH:'+json.dumps({
         self.worker = None
         self.current = None
         self.closing = False
+        self.events_path = Path(data_dir) / "upscale_events.json"
+        self.events = self._load_events()
         for job in db.list("upscale_jobs"):
             if job["status"] in ("queued", "running"):
                 self.update(job["id"], status="failed", error="服务重启，请重新提交")
         if self.handle.get("state") in ("allocating", "bootstrapping", "stopping"):
             self._save(state="error" if self.handle.get("endpoint") else "allocation_unknown",
                        error="服务重启，请核对超分机器并关闭后再试")
+            self._record({"time": time.time(), "state": self.handle.get("state"),
+                          "message": "服务重启时关闭尚未确认，请核对超分机器"})
+
+    def _load_events(self):
+        if self.events_path.is_file():
+            try:
+                saved = json.loads(self.events_path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                saved = []
+            if isinstance(saved, list):
+                return [item for item in saved if isinstance(item, dict) and item.get("message")][-400:]
+        return [item for item in (self.handle.get("logs") or []) if isinstance(item, dict) and item.get("message")][-400:]
+
+    def _record(self, entry):
+        if not isinstance(entry, dict) or not entry.get("message"):
+            return
+        last = self.events[-1] if self.events else None
+        if last and last.get("time") == entry.get("time") and last.get("message") == entry.get("message"):
+            return
+        self.events = (self.events + [entry])[-400:]
+        private_json(self.events_path, self.events)
+
+    async def _event(self, state=None, message=None):
+        await super()._event(state, message)
+        if message:
+            logs = self.handle.get("logs") or []
+            if logs:
+                self._record(logs[-1])
+
+    def _public(self):
+        state = super()._public()
+        state["logs"] = list(self.events)
+        state["upscale_backend"] = self.handle.get("upscale_backend")
+        return state
+
+    def reserve_start(self, *args, **kwargs):
+        super().reserve_start(*args, **kwargs)
+        logs = self.handle.get("logs") or []
+        if logs:
+            self._record(logs[-1])
+        return self._public()
 
     async def start(self, *args, **kwargs):
         try:
             return await super().start(*args, **kwargs)
         except Exception:
-            # Release a newly allocated GPU when the Vulkan test or installation fails.
+            # Release a newly allocated GPU when both Vulkan and CUDA checks fail.
             if self.handle.get("state") == "error" and self.handle.get("endpoint") and not self.closing:
                 error = self.handle.get("error")
                 await self.stop(reason="超分初始化失败")
@@ -68,7 +111,7 @@ print('DRAWING_HEALTH:'+json.dumps({
             raise
 
     async def _prepare_service(self, target_gpu):
-        await self._event("bootstrapping", "安装 Real-ESRGAN，检查 FFmpeg 和 Vulkan")
+        await self._event("bootstrapping", "安装 Real-ESRGAN，先检查 Vulkan，不可用时再检查 CUDA")
         source = (ROOT / "colab" / "video_upscale.py").read_text()
         code = f"""
 import importlib.util, json, pathlib
@@ -80,8 +123,18 @@ ds_spec.loader.exec_module(ds_upscale)
 ds_gpu = ds_upscale.prepare()
 print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
 """
-        gpu = await self.run_cell(code, timeout=900)
-        self._save(actual_gpu=gpu, error=None, disconnected_at=None)
+        result = await self.run_cell(code, timeout=900)
+        if isinstance(result, str):
+            gpu, backend = result, None
+        elif isinstance(result, dict) and result.get("gpu") and result.get("backend") in ("vulkan", "cuda"):
+            gpu, backend = result["gpu"], result["backend"]
+        else:
+            raise AdapterError("超分运行时没有返回可用的计算方式")
+        self._save(actual_gpu=gpu, upscale_backend=backend, error=None, disconnected_at=None)
+        if backend == "vulkan":
+            await self._event(message="Vulkan 自检通过，视频超分使用 Vulkan")
+        elif backend == "cuda":
+            await self._event(message="Vulkan 不可用，已改用 CUDA")
 
     async def run_cell(self, code, timeout=120):
         response = await self.execute(code, timeout=timeout)
@@ -195,7 +248,7 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
                 except Exception:
                     log.warning("超分临时文件清理失败 %s", ident)
             return await self.gallery.archive(ident, bytes(content), "upscale.mp4",
-                {"mode": "video_ncnn", **job["options"]}, parent_id=job["parent"],
+                {"mode": "video_" + (self.handle.get("upscale_backend") or "cuda"), **job["options"]}, parent_id=job["parent"],
                 project=(parent or {}).get("project"))
 
     async def shutdown_jobs(self):
@@ -214,6 +267,9 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
         try:
             await self.shutdown_jobs()
             return await super().stop(**kwargs)
+        except Exception as exc:
+            await self._event(message=f"关闭未成功，超分机器可能仍在运行：{exc}")
+            raise
         finally:
             self.closing = False
 
@@ -249,7 +305,7 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
         config.update({key: body[key] for key in DEFAULT_CONFIG if key in body})
         gpu = str(config.get("gpu") or "").upper()
         if gpu not in GPU_VRAM_GB:
-            raise ValueError("超分需要支持 Vulkan 的 GPU")
+            raise ValueError("超分需要 GPU，优先使用 Vulkan，不可用时使用 CUDA")
         if config.get("mode") not in ("temporary", "persistent"):
             raise ValueError("运行模式无效")
         idle = config.get("idle_minutes")
