@@ -73,6 +73,8 @@ class UpscaleTests(unittest.IsolatedAsyncioTestCase):
                          (3, "scale=2160:3840:flags=lanczos,setsar=1"))
         self.assertEqual(output_plan(854, 480, MODELS[1], 4, 1080),
                          (4, "scale=1922:1080:flags=lanczos,setsar=1"))
+        self.assertEqual(output_plan(1280, 720, MODELS[1], 4, 2160, False),
+                         (4, "pad=ceil(iw/2)*2:ceil(ih/2)*2"))
         await self.rt.start("T4")
         with self.assertRaisesRegex(ValueError, "目标分辨率"):
             self.rt.submit(dict(ncnn_model=MODELS[0], scale=2, tile=128, target_short=999))

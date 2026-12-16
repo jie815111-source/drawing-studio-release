@@ -1,9 +1,11 @@
 """Standalone Real-ESRGAN worker for the dedicated Colab session."""
 import hashlib
 from itertools import chain
+from queue import Empty, Full, Queue
 import shutil
 import subprocess
 import tempfile
+import threading
 import urllib.request
 import zipfile
 from pathlib import Path
@@ -19,6 +21,7 @@ ROOT = Path("/content/DrawingUpscale")
 URL = "https://github.com/xinntao/Real-ESRGAN/releases/download/v0.2.5.0/realesrgan-ncnn-vulkan-20220424-ubuntu.zip"
 SHA256 = "e5aa6eb131234b87c0c51f82b89390f5e3e642b7b70f2b9bbe95b6a285a40c96"
 MODELS = ["realesr-animevideov3", "realesrgan-x4plus", "realesrgan-x4plus-anime"]
+BATCH = 32
 
 
 def install():
@@ -38,18 +41,19 @@ def install():
     return root / "realesrgan-ncnn-vulkan"
 
 
-def output_plan(width, height, model, scale, target):
-    if not target:
+def output_plan(width, height, model, scale, target, fit=True):
+    if target and model == MODELS[0]:
+        short = min(width, height)
+        scale = next((n for n in (2, 3, 4) if n * short >= target), 4)
+    if not target or not fit:
         return scale, "pad=ceil(iw/2)*2:ceil(ih/2)*2"
     short = min(width, height)
-    if model == MODELS[0]:
-        scale = next((n for n in (2, 3, 4) if n * short >= target), 4)
     def edge(n):
         return max(2, (n * target + short) // (2 * short) * 2)
     return scale, f"scale={edge(width)}:{edge(height)}:flags=lanczos,setsar=1"
 
 
-def process(frames, source, output, fps, binary, model, scale, tile, temp, progress, target=0):
+def process(frames, source, output, fps, binary, model, scale, tile, temp, progress, target=0, fit=True):
     first = next(frames, None)
     if first is None:
         raise ValueError("视频没有可解码的画面")
@@ -57,45 +61,109 @@ def process(frames, source, output, fps, binary, model, scale, tile, temp, progr
     width, height = first.width, first.height
     if rotation in (90, 270):
         width, height = height, width
-    scale, filters = output_plan(width, height, model, scale, target)
+    scale, filters = output_plan(width, height, model, scale, target, fit)
     filters = {90: "transpose=cclock,", 180: "hflip,vflip,", 270: "transpose=clock,"}.get(rotation, "") + filters
     frames = chain([first], frames)
-    inputs, results = temp / "in", temp / "out"
-    inputs.mkdir()
-    results.mkdir()
     command = ["ffmpeg", "-v", "error", "-f", "image2pipe", "-framerate", str(fps),
                "-vcodec", "png", "-i", "pipe:0", "-i", str(source), "-map", "0:v:0",
                "-map", "1:a:0?", "-vf", filters, "-c:v", "libx264",
                "-crf", "16", "-pix_fmt", "yuv420p", "-c:a", "aac", "-movflags", "+faststart", str(output)]
     with (temp / "ffmpeg.log").open("w+") as log:
         encoder = subprocess.Popen(command, stdin=subprocess.PIPE, stderr=log)
+        decoded, upscaled = Queue(maxsize=2), Queue(maxsize=2)
+        errors = []
+        stop = threading.Event()
+
+        def put(queue, item):
+            while not stop.is_set():
+                try:
+                    queue.put(item, timeout=0.2)
+                    return True
+                except Full:
+                    pass
+            return False
+
+        def take(queue):
+            while not stop.is_set():
+                try:
+                    return queue.get(timeout=0.2)
+                except Empty:
+                    pass
+            return None
+
+        def fail(exc):
+            errors.append(exc)
+            stop.set()
+
+        def decode():
+            try:
+                index = 0
+                batch = []
+                folder = None
+                for frame in frames:
+                    if folder is None:
+                        folder = temp / f"in-{index}"
+                        folder.mkdir()
+                    name = f"{len(batch):04d}.png"
+                    frame.to_image().save(folder / name)
+                    batch.append(name)
+                    if len(batch) == BATCH:
+                        if not put(decoded, (folder, batch)):
+                            return
+                        index += 1
+                        batch, folder = [], None
+                if batch:
+                    if not put(decoded, (folder, batch)):
+                        return
+                put(decoded, None)
+            except Exception as exc:
+                fail(exc)
+
+        def upscale():
+            try:
+                while True:
+                    item = take(decoded)
+                    if item is None:
+                        put(upscaled, None)
+                        return
+                    folder, names = item
+                    results = temp / folder.name.replace("in-", "out-", 1)
+                    results.mkdir()
+                    run = subprocess.run(
+                        [str(binary), "-i", str(folder), "-o", str(results), "-m", "models",
+                         "-n", model, "-s", str(scale), "-t", str(tile), "-g", "0", "-f", "png"],
+                        cwd=binary.parent, capture_output=True, timeout=1800)
+                    if run.returncode or not all((results / name).is_file() for name in names):
+                        detail = run.stderr.decode(errors="replace")[-600:]
+                        raise RuntimeError(f"Real-ESRGAN 执行失败，请检查 GPU 的 Vulkan 驱动和显存。{detail}")
+                    shutil.rmtree(folder, ignore_errors=True)
+                    if not put(upscaled, (results, names)):
+                        return
+            except Exception as exc:
+                fail(exc)
+
         try:
+            workers = [threading.Thread(target=decode), threading.Thread(target=upscale)]
+            for worker in workers:
+                worker.start()
             count = 0
             while True:
-                names = []
-                for index in range(8):
-                    frame = next(frames, None)
-                    if frame is None:
-                        break
-                    name = f"{index:03d}.png"
-                    frame.to_image().save(inputs / name)
-                    names.append(name)
-                if not names:
+                item = take(upscaled)
+                if item is None:
                     break
-                run = subprocess.run(
-                    [str(binary), "-i", str(inputs), "-o", str(results), "-m", "models",
-                     "-n", model, "-s", str(scale), "-t", str(tile), "-g", "0", "-f", "png"],
-                    cwd=binary.parent, capture_output=True, timeout=600)
-                if run.returncode or not all((results / name).is_file() for name in names):
-                    detail = run.stderr.decode(errors="replace")[-600:]
-                    raise RuntimeError(f"Real-ESRGAN 执行失败，请检查 GPU 的 Vulkan 驱动和显存。{detail}")
+                results, names = item
                 for name in names:
                     with (results / name).open("rb") as image:
                         shutil.copyfileobj(image, encoder.stdin)
-                    (results / name).unlink()
-                    (inputs / name).unlink()
                     count += 1
                     progress(count)
+                shutil.rmtree(results, ignore_errors=True)
+            for worker in workers:
+                worker.join()
+            if errors:
+                raise errors[0]
+            if not count:
+                raise RuntimeError("超分没有产出画面")
             encoder.stdin.close()
             if encoder.wait(timeout=300) or not count:
                 raise BrokenPipeError
@@ -103,6 +171,7 @@ def process(frames, source, output, fps, binary, model, scale, tile, temp, progr
             log.seek(0)
             raise RuntimeError("视频编码失败：" + log.read()[-600:]) from exc
         finally:
+            stop.set()
             if encoder.poll() is None:
                 encoder.kill()
                 encoder.wait()
@@ -144,7 +213,8 @@ def work(folder, options):
             temp.replace(folder / "progress")
 
         process(capture.decode(stream), folder / "input", folder / "result.mp4", fps,
-                install(), options["model"], options["scale"], options["tile"], folder, update, options.get("target_short", 0))
+                install(), options["model"], options["scale"], options["tile"], folder, update,
+                options.get("target_short", 0), options.get("fit_target", True))
 
 
 processes = {}

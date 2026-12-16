@@ -26,6 +26,13 @@ const upscaleModels = {
   },
 };
 
+function recommendTile(gpu) {
+  const name = String(gpu || '').toUpperCase();
+  if (name.includes('H100') || name.includes('G4')) return 512;
+  if (name.includes('A100') || name.includes('L4')) return 256;
+  return 128;
+}
+
 const gpuHints = {
   T4: '16 GB · 视频超分首选，Vulkan 兼容最好',
   L4: '24 GB · 适合 4× 和较大分块',
@@ -48,6 +55,7 @@ const defaultConfig = {
   scale: 2,
   tile: 128,
   target_short: 0,
+  fit_target: true,
 };
 
 function formatUptime(seconds) {
@@ -72,9 +80,10 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
   const [gpuInfo, setGpuInfo] = useState(null);
   const [revision, setRevision] = useState(0);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
+  const [tileManual, setTileManual] = useState(false);
   const loadedConfig = useRef(false);
   const selectedModel = upscaleModels[config.model] || upscaleModels['realesr-animevideov3'];
-  const output = upscaleSize(size, config.target_short, config.scale, selectedModel.scales);
+  const output = upscaleSize(size, config.target_short, config.scale, selectedModel.scales, config.fit_target);
   const videoUrl = source ? '/api/gallery/' + encodeURIComponent(source) + '/media' : preview;
   const ready = runtime?.state === 'ready';
   const occupied = Boolean(runtime?.endpoint) || ['allocating', 'waiting_for_capacity', 'allocation_unknown', 'bootstrapping', 'stopping'].includes(runtime?.state);
@@ -99,6 +108,8 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
   const memoryPercent = memoryTotal > 0 ? Math.min(100, (memoryUsed / memoryTotal) * 100) : 0;
   const waitRemain = waiting && runtime?.next_retry_at ? Math.max(0, Math.ceil(runtime.next_retry_at - nowSec)) : 0;
   const locked = occupied && !unknown;
+  const tileGpu = runtime?.actual_gpu || config.gpu;
+  const suggestedTile = recommendTile(tileGpu);
 
   function update(changes) {
     setConfig(current => ({ ...current, ...changes }));
@@ -110,7 +121,11 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
     const cards = (data.gpus || []).filter(card => card.id !== 'CPU' && Object.hasOwn(gpuHints, card.id));
     setGpus(cards);
     setGpuInfo(data);
-    setConfig(current => cards.some(card => card.id === current.gpu) ? current : { ...current, gpu: cards[0]?.id || current.gpu });
+    setConfig(current => {
+      if (cards.some(card => card.id === current.gpu)) return current;
+      const gpu = cards[0]?.id || current.gpu;
+      return tileManual ? { ...current, gpu } : { ...current, gpu, tile: recommendTile(gpu) };
+    });
   }
 
   useEffect(() => {
@@ -125,6 +140,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
         if (state.config && !loadedConfig.current) {
           loadedConfig.current = true;
           setConfig({ ...defaultConfig, ...state.config });
+          setTileManual(state.config.tile !== recommendTile(state.config.gpu));
         }
       } catch (e) {
         if (current) setError(e.message);
@@ -218,6 +234,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
         scale: output?.native ?? config.scale,
         tile: config.tile,
         target_short: config.target_short,
+        fit_target: config.fit_target,
       });
       setRevision(value => value + 1);
     } catch (e) {
@@ -338,7 +355,10 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
             </select>
           </Field>
           <Field label="GPU 型号" hint="视频超分依赖 Vulkan，CPU 无法处理">
-            <select value={config.gpu} disabled={locked || !!busy} onChange={e => update({ gpu: e.target.value })}>
+            <select value={config.gpu} disabled={locked || !!busy} onChange={e => {
+              const gpu = e.target.value;
+              update(tileManual ? { gpu } : { gpu, tile: recommendTile(gpu) });
+            }}>
               {(gpus.length ? gpus : Object.keys(gpuHints).map(id => ({ id }))).map(card => (
                 <option key={card.id} value={card.id}>{card.id} · {gpuHints[card.id]}</option>
               ))}
@@ -455,18 +475,38 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
                 </select>
               </Field>
             )}
-            <Field label="分块大小" hint="显存不足时选较小的分块">
-              <select value={config.tile} disabled={!!busy} onChange={e => update({ tile: Number(e.target.value) })}>
-                {[64, 128, 256, 512].map(n => <option key={n} value={n}>{n} px</option>)}
+            {config.target_short > 0 && (
+              <Field label="输出尺寸" hint="对齐会缩放到所选分辨率；保留则输出模型放大后的原始尺寸">
+                <select value={config.fit_target ? 'fit' : 'native'} disabled={!!busy} onChange={e => update({ fit_target: e.target.value === 'fit' })}>
+                  <option value="fit">对齐目标分辨率</option>
+                  <option value="native">保留模型原始尺寸</option>
+                </select>
+              </Field>
+            )}
+            <Field label="分块大小" hint={`${tileGpu} 推荐 ${suggestedTile} px。显存不足时改小，仍可手动调整`}>
+              <select value={config.tile} disabled={!!busy} onChange={e => {
+                setTileManual(true);
+                update({ tile: Number(e.target.value) });
+              }}>
+                {[64, 128, 256, 512].map(n => <option key={n} value={n}>{n} px{n === suggestedTile ? ' · 推荐' : ''}</option>)}
               </select>
             </Field>
+            {config.tile !== suggestedTile && (
+              <Button disabled={!!busy} onClick={() => {
+                setTileManual(false);
+                update({ tile: suggestedTile });
+              }}>改用推荐分块 {suggestedTile} px</Button>
+            )}
             {output ? (
               <div className="upscale-model-info" role="status">
                 <strong>原片 {size.width} × {size.height} → 输出 {output.w} × {output.h}</strong>
                 <span>尺寸约 {+output.ratio.toFixed(2)}× · 总像素约为原片的 {+output.pixels.toFixed(2)} 倍</span>
-                <small className="muted">模型 {output.native}×{output.ratio > output.native
-                  ? '，再由 FFmpeg 放大到目标尺寸，额外放大不会增加 AI 细节'
-                  : output.ratio < output.native ? '，再由 FFmpeg 缩小到目标尺寸' : ''}</small>
+                <small className="muted">模型 {output.native}× 输出 {output.modelW} × {output.modelH}{
+                  !output.resized ? ''
+                    : output.w * output.h < output.modelW * output.modelH
+                      ? '，再缩小到目标尺寸'
+                      : '，再放大到目标尺寸，额外放大会增加像素但不会增加 AI 细节'
+                }</small>
                 {output.ratio <= 1 && <span>目标尺寸未超过原片，仍会执行超分并消耗 GPU 时间。</span>}
               </div>
             ) : <small className="muted">{source || file ? '暂未读取到尺寸，提交后将按源视频计算。' : '选择视频后可预览输出尺寸。'}</small>}
@@ -483,7 +523,9 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
             {!jobs.length && <small className="muted">提交的视频会在这里依次处理，完成后自动保存到图库。</small>}
             {jobs.map(job => (
               <article className="stack" key={job.id}>
-                <strong>{job.filename} · {job.options.target_short ? '短边 ' + job.options.target_short + ' px' : job.options.scale + '×'}</strong>
+                <strong>{job.filename} · {job.options.target_short
+                  ? (job.options.fit_target === false ? '模型 ' : '短边 ') + (job.options.fit_target === false ? job.options.scale + '×' : job.options.target_short + ' px')
+                  : job.options.scale + '×'}</strong>
                 <div className="row between">
                   <span>{{ queued: '排队中', running: job.stage, completed: '已完成', failed: '失败', cancelled: '已取消' }[job.status]}</span>
                   {['queued', 'running'].includes(job.status) && (

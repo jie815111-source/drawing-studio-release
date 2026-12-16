@@ -24,6 +24,7 @@ DEFAULT_CONFIG = {
     "scale": 2,
     "tile": 128,
     "target_short": 0,
+    "fit_target": True,
 }
 
 log = logging.getLogger(__name__)
@@ -111,6 +112,9 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
         target = body.get("target_short", 0)
         if type(target) is not int or target not in (0, 1080, 1440, 2160, 4320):
             raise ValueError("目标分辨率无效")
+        fit = body.get("fit_target", True)
+        if type(fit) is not bool:
+            raise ValueError("输出尺寸选项无效")
         if type(tile) is not int or tile not in (64, 128, 256, 512):
             raise ValueError("分块大小无效")
         parent = body.get("source_video_id")
@@ -123,7 +127,7 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
         elif not isinstance(name, str) or Path(name).name != name or not (self.data_dir / "uploads" / name).is_file():
             raise ValueError("请重新上传视频")
         job = self.update(uuid.uuid4().hex, status="queued", filename=name, parent=parent,
-                          options={"scale": scale, "tile": tile, "model": model, "target_short": target}, progress=0)
+                          options={"scale": scale, "tile": tile, "model": model, "target_short": target, "fit_target": fit}, progress=0)
         self.touch_activity()
         if not self.worker or self.worker.done():
             self.worker = asyncio.create_task(self.consume())
@@ -265,6 +269,8 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
             raise ValueError("分块大小无效")
         if config.get("target_short") not in (0, 1080, 1440, 2160, 4320):
             raise ValueError("目标分辨率无效")
+        if type(config.get("fit_target")) is not bool:
+            raise ValueError("输出尺寸选项无效")
         config.update(
             gpu=gpu,
             fallback_gpus=[str(item).upper() for item in fallback],
