@@ -25,6 +25,7 @@ DEFAULT_CONFIG = {
     "tile": 128,
     "target_short": 0,
     "fit_target": True,
+    "backend": "vulkan",
 }
 
 log = logging.getLogger(__name__)
@@ -90,6 +91,8 @@ print('DRAWING_HEALTH:'+json.dumps({
         state = super()._public()
         state["logs"] = list(self.events)
         state["upscale_backend"] = self.handle.get("upscale_backend")
+        state["upscale_backends"] = self.handle.get("upscale_backends") or []
+        state["gpu_util"] = self.handle.get("gpu_util")
         return state
 
     def reserve_start(self, *args, **kwargs):
@@ -111,7 +114,7 @@ print('DRAWING_HEALTH:'+json.dumps({
             raise
 
     async def _prepare_service(self, target_gpu):
-        await self._event("bootstrapping", "安装 Real-ESRGAN，先检查 Vulkan，不可用时再检查 CUDA")
+        await self._event("bootstrapping", "安装 Real-ESRGAN，同时检查 Vulkan 和 CUDA")
         source = (ROOT / "colab" / "video_upscale.py").read_text()
         code = f"""
 import importlib.util, json, pathlib
@@ -125,16 +128,23 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
 """
         result = await self.run_cell(code, timeout=900)
         if isinstance(result, str):
-            gpu, backend = result, None
+            gpu, backend, backends = result, None, []
         elif isinstance(result, dict) and result.get("gpu") and result.get("backend") in ("vulkan", "cuda"):
             gpu, backend = result["gpu"], result["backend"]
+            raw = result.get("backends") if isinstance(result.get("backends"), list) else [backend]
+            backends = [item for item in raw if item in ("vulkan", "cuda")]
+            if backend not in backends:
+                backends = [backend, *backends]
         else:
             raise AdapterError("超分运行时没有返回可用的计算方式")
-        self._save(actual_gpu=gpu, upscale_backend=backend, error=None, disconnected_at=None)
-        if backend == "vulkan":
-            await self._event(message="Vulkan 自检通过，视频超分使用 Vulkan")
-        elif backend == "cuda":
-            await self._event(message="Vulkan 不可用，已改用 CUDA")
+        self._save(actual_gpu=gpu, upscale_backend=backend, upscale_backends=backends,
+                   error=None, disconnected_at=None)
+        if backends == ["vulkan", "cuda"]:
+            await self._event(message="Vulkan 和 CUDA 都可用，可以在页面上选择")
+        elif backends == ["vulkan"]:
+            await self._event(message="仅 Vulkan 可用，视频超分使用 Vulkan")
+        elif backends == ["cuda"]:
+            await self._event(message="仅 CUDA 可用，视频超分使用 CUDA")
 
     async def run_cell(self, code, timeout=120):
         response = await self.execute(code, timeout=timeout)
@@ -153,6 +163,35 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
     def update(self, ident, **values):
         return self.db.save("upscale_jobs", {"id": ident, **values})
 
+    def preview_path(self, ident):
+        if not ident or Path(ident).name != ident:
+            return None
+        path = self.data_dir / "upscale_previews" / f"{ident}.jpg"
+        return path if path.is_file() else None
+
+    def clear_preview(self, ident):
+        path = self.data_dir / "upscale_previews" / f"{ident}.jpg"
+        path.unlink(missing_ok=True)
+        job = self.db.get("upscale_jobs", ident)
+        if job and job.get("preview"):
+            self.update(ident, preview=False)
+
+    async def refresh_preview(self, ident):
+        try:
+            payload = await self.control(ident, "preview")
+            if not payload:
+                return
+            raw = base64.b64decode(payload, validate=True)
+        except Exception:
+            return
+        folder = self.data_dir / "upscale_previews"
+        folder.mkdir(exist_ok=True)
+        path = folder / f"{ident}.jpg"
+        temporary = folder / f"{ident}.tmp"
+        temporary.write_bytes(raw)
+        temporary.replace(path)
+        self.update(ident, preview=True, preview_at=time.time())
+
     def submit(self, body):
         if self.closing or self.handle.get("state") != "ready":
             raise AdapterError("请先启动视频超分机器")
@@ -170,6 +209,10 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
             raise ValueError("输出尺寸选项无效")
         if type(tile) is not int or tile not in (64, 128, 256, 512):
             raise ValueError("分块大小无效")
+        available = self.handle.get("upscale_backends") or [self.handle.get("upscale_backend")]
+        backend = body.get("backend") or self.handle.get("upscale_backend") or self.config.get("backend")
+        if backend not in available:
+            raise ValueError("所选超分方式当前不可用")
         parent = body.get("source_video_id")
         name = body.get("source_video")
         if parent:
@@ -180,7 +223,8 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
         elif not isinstance(name, str) or Path(name).name != name or not (self.data_dir / "uploads" / name).is_file():
             raise ValueError("请重新上传视频")
         job = self.update(uuid.uuid4().hex, status="queued", filename=name, parent=parent,
-                          options={"scale": scale, "tile": tile, "model": model, "target_short": target, "fit_target": fit}, progress=0)
+                          options={"scale": scale, "tile": tile, "model": model, "target_short": target,
+                                   "fit_target": fit, "backend": backend}, progress=0)
         self.touch_activity()
         if not self.worker or self.worker.done():
             self.worker = asyncio.create_task(self.consume())
@@ -234,6 +278,10 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
                     count, total = info["frames"]
                     self.update(ident, stage=f"超分中 · {count} 帧",
                                 progress=10 + min(79, int(80 * count / total)) if total else 10)
+                    if info.get("memory_total"):
+                        self._save(memory_used=info.get("memory_used"), memory_total=info["memory_total"],
+                                   gpu_util=info.get("gpu_util"))
+                    await self.refresh_preview(ident)
                     await asyncio.sleep(2)
                 content = bytearray()
                 while len(content) < info["size"]:
@@ -247,8 +295,9 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
                     await self.control(ident, "clean")
                 except Exception:
                     log.warning("超分临时文件清理失败 %s", ident)
+                self.clear_preview(ident)
             return await self.gallery.archive(ident, bytes(content), "upscale.mp4",
-                {"mode": "video_" + (self.handle.get("upscale_backend") or "cuda"), **job["options"]}, parent_id=job["parent"],
+                {"mode": "video_" + job["options"].get("backend", "cuda"), **job["options"]}, parent_id=job["parent"],
                 project=(parent or {}).get("project"))
 
     async def shutdown_jobs(self):
@@ -286,6 +335,25 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
         if self.handle.get("state") == "ready" and not self.closing and (not self.worker or self.worker.done()):
             if time.time() - self.last_activity >= 60 * self.handle.get("idle_minutes", 30):
                 await self.stop(trigger="idle_watchdog", require_ready=True)
+
+    async def status(self):
+        state = await super().status()
+        if (self.handle.get("endpoint") and self.handle.get("state") == "ready"
+                and not self.kernel_lock.locked() and not self.closing
+                and time.monotonic() - getattr(self, "_gpu_checked", 0) > 5):
+            self._gpu_checked = time.monotonic()
+            try:
+                stats = await self.run_cell(
+                    "print('UPSCALE_RESULT:' + json.dumps(ds_upscale.gpu_stats()))", timeout=20)
+                if isinstance(stats, dict) and stats.get("memory_total"):
+                    self._save(memory_used=stats.get("memory_used"), memory_total=stats["memory_total"],
+                               gpu_util=stats.get("gpu_util"))
+                    state.update(memory_used=stats.get("memory_used"), memory_total=stats["memory_total"],
+                                 gpu_util=stats.get("gpu_util"))
+            except Exception:
+                pass
+        state["gpu_util"] = self.handle.get("gpu_util")
+        return state
 
     def _load_config(self):
         config = dict(DEFAULT_CONFIG)
@@ -327,6 +395,8 @@ print('UPSCALE_RESULT:' + json.dumps(ds_gpu))
             raise ValueError("目标分辨率无效")
         if type(config.get("fit_target")) is not bool:
             raise ValueError("输出尺寸选项无效")
+        if config.get("backend") not in ("vulkan", "cuda"):
+            raise ValueError("超分方式无效")
         config.update(
             gpu=gpu,
             fallback_gpus=[str(item).upper() for item in fallback],

@@ -67,6 +67,29 @@ def output_plan(width, height, model, scale, target, fit=True):
     return scale, f"scale={edge(width)}:{edge(height)}:flags=lanczos,setsar=1"
 
 
+def save_preview(image_path, folder):
+    from PIL import Image
+    preview = folder / "preview.jpg"
+    temporary = folder / "preview.tmp"
+    with Image.open(image_path) as image:
+        frame = image.convert("RGB")
+        frame.thumbnail((1280, 1280))
+        frame.save(temporary, "JPEG", quality=80)
+    temporary.replace(preview)
+
+
+def gpu_stats():
+    text = subprocess.getoutput(
+        "nvidia-smi --query-gpu=memory.used,memory.total,utilization.gpu --format=csv,noheader,nounits"
+    )
+    used, total, util = [part.strip() for part in text.splitlines()[0].split(",")]
+    return {
+        "memory_used": int(float(used) * 1024 ** 2),
+        "memory_total": int(float(total) * 1024 ** 2),
+        "gpu_util": int(float(util)),
+    }
+
+
 def weight_path(model):
     url, size = WEIGHTS[model]
     folder = ROOT / "weights"
@@ -304,6 +327,10 @@ def process(frames, source, output, fps, network, device, model, scale, tile, te
                         shutil.copyfileobj(image, encoder.stdin)
                     count += 1
                     progress(count)
+                    try:
+                        save_preview(results / name, temp)
+                    except Exception:
+                        pass
                 shutil.rmtree(results, ignore_errors=True)
             for worker in workers:
                 worker.join()
@@ -332,16 +359,20 @@ def prepare():
         subprocess.run(["apt-get", "update", "-qq"], check=True)
         subprocess.run(["apt-get", "install", "-y", "ffmpeg"], check=True)
     subprocess.run([sys.executable, "-m", "pip", "install", "-q", "av", "Pillow"], check=True)
-    ok, detail = vulkan_probe()
-    if ok:
-        (ROOT / "backend").write_text("vulkan")
-        return {"gpu": gpu_name(), "backend": "vulkan"}
-    try:
-        prepare_cuda()
-    except Exception as exc:
-        raise RuntimeError("Vulkan 不可用，CUDA 也不可用。" + detail + " " + str(exc)) from exc
-    (ROOT / "backend").write_text("cuda")
-    return {"gpu": gpu_name(), "backend": "cuda", "vulkan_error": detail[-240:]}
+    vulkan_ok, vulkan_detail = vulkan_probe()
+    cuda_ok, cuda_detail = cuda_probe()
+    backends = [name for name, ok in (("vulkan", vulkan_ok), ("cuda", cuda_ok)) if ok]
+    if not backends:
+        raise RuntimeError("Vulkan 和 CUDA 都不可用。" + vulkan_detail + " " + cuda_detail)
+    backend = backends[0]
+    (ROOT / "backend").write_text(backend)
+    (ROOT / "backends").write_text(json.dumps(backends))
+    result = {"gpu": gpu_name(), "backend": backend, "backends": backends}
+    if not vulkan_ok:
+        result["vulkan_error"] = vulkan_detail[-240:]
+    if not cuda_ok:
+        result["cuda_error"] = cuda_detail[-240:]
+    return result
 
 
 def gpu_name():
@@ -388,6 +419,14 @@ def prepare_cuda():
         raise RuntimeError("CUDA 超分自检失败，输出尺寸不正确")
 
 
+def cuda_probe():
+    try:
+        prepare_cuda()
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)[-240:]
+
+
 def selected_backend():
     path = ROOT / "backend"
     if path.is_file():
@@ -400,6 +439,17 @@ def selected_backend():
         prepare_cuda()
     path.write_text(name)
     return name
+
+
+def job_backend(options):
+    backend = options.get("backend")
+    path = ROOT / "backends"
+    available = json.loads(path.read_text()) if path.is_file() else []
+    if backend in ("vulkan", "cuda"):
+        if available and backend not in available:
+            raise RuntimeError("这台机器不支持所选的超分方式")
+        return backend
+    return selected_backend()
 
 
 def process_vulkan(frames, source, output, fps, binary, model, scale, tile, temp, progress, target=0, fit=True):
@@ -506,6 +556,10 @@ def process_vulkan(frames, source, output, fps, binary, model, scale, tile, temp
                         shutil.copyfileobj(image, encoder.stdin)
                     count += 1
                     progress(count)
+                    try:
+                        save_preview(results / name, temp)
+                    except Exception:
+                        pass
                 shutil.rmtree(results, ignore_errors=True)
             for worker in workers:
                 worker.join()
@@ -543,7 +597,7 @@ def work(folder, options):
             temp.replace(folder / "progress")
 
         target, fit = options.get("target_short", 0), options.get("fit_target", True)
-        if selected_backend() == "vulkan":
+        if job_backend(options) == "vulkan":
             process_vulkan(capture.decode(stream), folder / "input", folder / "result.mp4", fps,
                            install(), options["model"], options["scale"], options["tile"], folder, update,
                            target, fit)
@@ -573,10 +627,20 @@ def control(job, action, value=None):
         code = processes[job].poll()
         if code is None:
             path = folder / "progress"
-            return {"frames": json.loads(path.read_text()) if path.exists() else [0, 0]}
+            info = {"frames": json.loads(path.read_text()) if path.exists() else [0, 0]}
+            try:
+                info.update(gpu_stats())
+            except Exception:
+                pass
+            return info
         if code:
             raise RuntimeError((folder / "error").read_text()[-700:] or f"超分进程异常退出 {code}")
         return {"size": (folder / "result.mp4").stat().st_size}
+    if action == "preview":
+        path = folder / "preview.jpg"
+        if not path.is_file():
+            return ""
+        return base64.b64encode(path.read_bytes()).decode()
     if action == "read":
         with (folder / "result.mp4").open("rb") as file:
             file.seek(value)

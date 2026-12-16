@@ -2314,6 +2314,8 @@ progress.progress-paused::-moz-progress-bar { background: var(--warn); }
 .video-upscale.machine-layout { align-items: start; }
 .video-upscale .stack { display: grid; gap: 16px; }
 .video-upscale video { width: 100%; max-height: 52vh; background: #111; border-radius: 10px; }
+.video-upscale video.preview-collapsed { display: none; }
+.video-upscale .upscale-live-preview { width: 100%; max-height: 52vh; object-fit: contain; background: #111; border-radius: 10px; }
 .video-upscale .section { min-width: 0; overflow-wrap: anywhere; }
 .title-right:has(.upscale-entry) { flex-wrap: wrap; }
 .video-upscale .upscale-model-info {

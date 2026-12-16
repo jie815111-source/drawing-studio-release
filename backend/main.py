@@ -1070,6 +1070,14 @@ async def cancel_upscale(ident: str):
     return job
 
 
+@app.get('/api/upscale/jobs/{ident}/preview')
+async def upscale_preview(ident: str):
+    path = upscale_runtime.preview_path(ident)
+    if not path:
+        raise HTTPException(404, '预览还不存在')
+    return FileResponse(path, media_type='image/jpeg', headers={'Cache-Control': 'no-store'})
+
+
 @app.get('/api/llm/presets')
 async def llm_presets():
     from .llm_runtime import DEFAULT_LLM_CONFIG, LLM_PRESETS, public_llm_config

@@ -26,7 +26,7 @@ class UpscaleTests(unittest.IsolatedAsyncioTestCase):
         self.rt.gpus = AsyncMock(return_value={"gpus": [{"id": "T4"}], "balance": 200})
         self.rt._list_assignments = AsyncMock(return_value=[])
         self.rt.quota = AsyncMock(return_value=None)
-        self.rt.execute = AsyncMock(return_value={"stdout": 'UPSCALE_RESULT:{"gpu":"T4","backend":"vulkan"}'})
+        self.rt.execute = AsyncMock(return_value={"stdout": 'UPSCALE_RESULT:{"gpu":"T4","backend":"vulkan","backends":["vulkan","cuda"]}'})
         self.rt._tun_call = AsyncMock(return_value={
             "endpoint": "upscale", "runtimeProxyInfo": {"url": "https://example.invalid", "token": "test"}
         })
@@ -37,7 +37,8 @@ class UpscaleTests(unittest.IsolatedAsyncioTestCase):
         await self.rt.start("T4")
         self.assertEqual(self.rt.handle["state"], "ready")
         self.assertEqual(self.rt.handle["upscale_backend"], "vulkan")
-        self.assertTrue(any("Vulkan 自检通过" in item["message"] for item in self.rt.events))
+        self.assertEqual(self.rt.handle["upscale_backends"], ["vulkan", "cuda"])
+        self.assertTrue(any("Vulkan 和 CUDA 都可用" in item["message"] for item in self.rt.events))
         self.assertNotIn("ComfyUI", self.rt.execute.call_args.args[0])
         self.assertTrue(self.rt.cu_ledger.summary()["scopes"]["upscale"]["active"])
         self.rt._assignments = AsyncMock(side_effect=[[{"endpoint": "upscale"}], []])
@@ -106,8 +107,20 @@ class UpscaleTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_cuda_fallback_is_recorded(self):
         self.rt.execute = AsyncMock(return_value={
-            "stdout": 'UPSCALE_RESULT:{"gpu":"T4","backend":"cuda","vulkan_error":"vkCreateInstance failed"}'
+            "stdout": 'UPSCALE_RESULT:{"gpu":"T4","backend":"cuda","backends":["cuda"],"vulkan_error":"vkCreateInstance failed"}'
         })
         await self.rt.start("T4")
         self.assertEqual(self.rt.handle["upscale_backend"], "cuda")
-        self.assertTrue(any("已改用 CUDA" in item["message"] for item in self.rt.events))
+        self.assertTrue(any("仅 CUDA 可用" in item["message"] for item in self.rt.events))
+        with self.assertRaisesRegex(ValueError, "超分方式"):
+            self.rt.submit(dict(ncnn_model="realesr-animevideov3", scale=2, tile=128, backend="vulkan"))
+
+    async def test_choose_backend_when_both_available(self):
+        await self.rt.start("T4")
+        folder = self.rt.data_dir / "uploads"
+        folder.mkdir(exist_ok=True)
+        (folder / "sample.mp4").touch()
+        job = self.rt.submit(dict(source_video="sample.mp4", ncnn_model="realesr-animevideov3",
+                                  scale=2, tile=128, backend="cuda"))
+        self.assertEqual(job["options"]["backend"], "cuda")
+        await self.rt.shutdown_jobs()

@@ -56,6 +56,7 @@ const defaultConfig = {
   tile: 128,
   target_short: 0,
   fit_target: true,
+  backend: 'vulkan',
 };
 
 function formatUptime(seconds) {
@@ -96,6 +97,8 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
   const [revision, setRevision] = useState(0);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [tileManual, setTileManual] = useState(false);
+  const [previewOpen, setPreviewOpen] = useState(true);
+  const [livePreviewOpen, setLivePreviewOpen] = useState(true);
   const loadedConfig = useRef(false);
   const selectedModel = upscaleModels[config.model] || upscaleModels['realesr-animevideov3'];
   const output = upscaleSize(size, config.target_short, config.scale, selectedModel.scales, config.fit_target);
@@ -121,11 +124,14 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
   const memoryUsed = runtime?.memory_used;
   const memoryTotal = runtime?.memory_total;
   const memoryPercent = memoryTotal > 0 ? Math.min(100, (memoryUsed / memoryTotal) * 100) : 0;
+  const gpuUtil = Number.isFinite(runtime?.gpu_util) ? runtime.gpu_util : null;
   const waitRemain = waiting && runtime?.next_retry_at ? Math.max(0, Math.ceil(runtime.next_retry_at - nowSec)) : 0;
   const locked = occupied && !unknown;
   const tileGpu = runtime?.actual_gpu || config.gpu;
   const suggestedTile = recommendTile(tileGpu);
-  const backendLabel = runtime?.upscale_backend === 'vulkan' ? 'Vulkan' : runtime?.upscale_backend === 'cuda' ? 'CUDA' : 'Vulkan 优先';
+  const availableBackends = runtime?.upscale_backends || [];
+  const chosenBackend = availableBackends.includes(config.backend) ? config.backend : (availableBackends[0] || config.backend);
+  const backendLabel = chosenBackend === 'cuda' ? 'CUDA' : chosenBackend === 'vulkan' ? 'Vulkan' : '待检测';
   const logs = runtime?.logs || [];
   const stopResult = upscaleStopResult(runtime, logs);
 
@@ -163,7 +169,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
       } catch (e) {
         if (current) setError(e.message);
       } finally {
-        if (current) timer = setTimeout(load, 4000);
+        if (current) timer = setTimeout(load, 2000);
       }
     }
     load();
@@ -253,6 +259,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
         tile: config.tile,
         target_short: config.target_short,
         fit_target: config.fit_target,
+        backend: chosenBackend,
       });
       setRevision(value => value + 1);
     } catch (e) {
@@ -291,7 +298,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
               · {runtime?.actual_gpu || runtime?.gpu || config.gpu}
             </span>
           </h2>
-          <p className="muted">{runtime?.message || (ready ? '视频超分已就绪' : '超分机器未启动。开机后先检查 Vulkan，不可用时改用 CUDA。')}</p>
+          <p className="muted">{runtime?.message || (ready ? '视频超分已就绪' : '超分机器未启动。开机后会同时检查 Vulkan 和 CUDA。')}</p>
           {waiting && (
             <div className="waiting-banner" role="status">
               <div className="row between wrap" style={{ gap: 8 }}>
@@ -340,6 +347,11 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
             </strong>
           </div>
           <progress max="100" value={memoryPercent} style={{ marginBottom: 14 }} />
+          <div className="memory-label">
+            <span>GPU 利用率</span>
+            <strong>{gpuUtil == null ? '—' : `${gpuUtil}%`}</strong>
+          </div>
+          <progress max="100" value={gpuUtil || 0} style={{ marginBottom: 14 }} />
           <ErrorBox error={error || runtime?.error} />
           <div className="row actions wrap">
             {!occupied && !unknown && (
@@ -372,7 +384,7 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
               ))}
             </select>
           </Field>
-          <Field label="GPU 型号" hint="开机后先检查 Vulkan，不支持时改用 CUDA">
+          <Field label="GPU 型号" hint="开机后同时检查 Vulkan 和 CUDA，至少一种可用即可启动">
             <select value={config.gpu} disabled={locked || !!busy} onChange={e => {
               const gpu = e.target.value;
               update(tileManual ? { gpu } : { gpu, tile: recommendTile(gpu) });
@@ -457,13 +469,22 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
                 e.target.value = '';
               }} />
             </label>
-            {active && videoUrl && <video key={videoUrl} controls preload="metadata" src={videoUrl} onLoadedMetadata={e => {
+            {active && videoUrl && <video className={previewOpen ? '' : 'preview-collapsed'} key={videoUrl} controls preload="metadata" src={videoUrl} onLoadedMetadata={e => {
               setSize({ width: e.target.videoWidth, height: e.target.videoHeight });
             }} />}
+            {videoUrl && (
+              <Button onClick={() => setPreviewOpen(open => !open)}>{previewOpen ? '收起预览' : '展开预览'}</Button>
+            )}
           </div>
         </Section>
         <Section title={`Real-ESRGAN · ${backendLabel}`}>
           <div className="stack">
+            <Field label="超分方式" hint={availableBackends.length > 1 ? '这台机器两种都可用，提交前可以选择' : ready ? '这台机器目前只支持这一种' : '开机并完成检测后，可在这里选择'}>
+              <select value={chosenBackend} disabled={!!busy || availableBackends.length < 2} onChange={e => update({ backend: e.target.value })}>
+                <option value="vulkan" disabled={ready && !availableBackends.includes('vulkan')}>Vulkan</option>
+                <option value="cuda" disabled={ready && !availableBackends.includes('cuda')}>CUDA</option>
+              </select>
+            </Field>
             <Field label="超分模型">
               <select disabled={!!busy} value={config.model} onChange={e => update({
                 model: e.target.value,
@@ -552,6 +573,14 @@ export default function VideoUpscale({ active, settings, navigate, openSettings 
                   {job.result && <a href={job.result} download>下载 MP4</a>}
                 </div>
                 {job.status === 'running' && <progress value={job.progress} max="100" />}
+                {job.status === 'running' && job.preview && (
+                  <div className="stack">
+                    <Button onClick={() => setLivePreviewOpen(open => !open)}>{livePreviewOpen ? '收起超分预览' : '展开超分预览'}</Button>
+                    {livePreviewOpen && (
+                      <img className="upscale-live-preview" alt="最近完成的一帧" src={`/api/upscale/jobs/${job.id}/preview?t=${job.preview_at}`} />
+                    )}
+                  </div>
+                )}
                 <ErrorBox error={job.error} />
               </article>
             ))}
