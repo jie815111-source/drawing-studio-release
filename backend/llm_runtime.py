@@ -1326,6 +1326,8 @@ class LlmRuntime:
                         await self._sleep(delay)
 
                 self._save(next_retry_at=None, current_target_gpu=target_gpu)
+                if assigned['endpoint'] in self._protected_endpoint_set():
+                    raise AdapterError('分配的实例已被其他工作台占用，请重新申请')
                 self._proxy(assigned)
                 if self.cu_ledger is not None:
                     self.cu_ledger.bind_endpoint(

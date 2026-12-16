@@ -1,4 +1,4 @@
-"""Independent CU (Compute Unit) accounting ledger split across Drawing and LLM runtimes."""
+"""Independent CU (Compute Unit) accounting ledger split across Drawing, LLM and video upscaling runtimes."""
 from __future__ import annotations
 
 import json
@@ -12,10 +12,11 @@ from .runtime import private_json
 
 ROOT = Path(os.environ.get('DRAWING_ROOT', str(Path(__file__).resolve().parent.parent)))
 
-VALID_SCOPES = ('image', 'llm')
+VALID_SCOPES = ('image', 'llm', 'upscale')
 SCOPE_LABELS = {
     'image': '生图',
     'llm': '大模型',
+    'upscale': '视频超分',
 }
 
 # Nominal hourly Colab CU burn rates used as priors before a runtime is observed alone.
@@ -61,7 +62,7 @@ def _blank_ledger() -> dict:
 
 
 class CuLedger:
-    """Tracks and apportions Colab CU consumption independently for 'image' and 'llm' scopes."""
+    """Tracks and apportions Colab CU consumption independently for each runtime."""
 
     def __init__(self, path: Path | str | None = None):
         if path is None:
@@ -546,9 +547,10 @@ class CuLedger:
             }
 
         aid = act.get('account_id')
-        other_scope = 'llm' if s == 'image' else 'image'
-        other_act = self._scope_state(other_scope).get('active_session')
-        shared_account = bool(isinstance(other_act, dict) and other_act.get('account_id') == aid)
+        shared_account = any(
+            (self._scope_state(other).get('active_session') or {}).get('account_id') == aid
+            for other in VALID_SCOPES if other != s
+        )
 
         started = _finite(act.get('started_at'), ts)
         last_tick = _finite(act.get('last_tick_ts'), started)

@@ -1,0 +1,78 @@
+import asyncio
+import os
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import AsyncMock, patch
+
+from .cu_accounting import CuLedger
+from .database import Database
+from .runtime import AdapterError, Runtime
+from .upscale_runtime import UpscaleRuntime
+
+
+class UpscaleTests(unittest.IsolatedAsyncioTestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        root = Path(temp.name)
+        env = patch.dict(os.environ, {"DRAWING_DATA": str(root)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.db = Database(root / "db.sqlite3")
+        self.rt = UpscaleRuntime(dict, self.db, AsyncMock(), None, root,
+                                 cu_ledger=CuLedger(root / "ledger.json"),
+                                 protected_endpoints=lambda: ["drawing", "llm"])
+        self.rt.gpus = AsyncMock(return_value={"gpus": [{"id": "T4"}], "balance": 200})
+        self.rt._list_assignments = AsyncMock(return_value=[])
+        self.rt.quota = AsyncMock(return_value=None)
+        self.rt.execute = AsyncMock(return_value={"stdout": 'UPSCALE_RESULT:"T4"'})
+        self.rt._tun_call = AsyncMock(return_value={
+            "endpoint": "upscale", "runtimeProxyInfo": {"url": "https://example.invalid", "token": "test"}
+        })
+
+    async def test_separate_machine_and_shutdown(self):
+        drawing = Runtime(dict)
+        drawing._save(state="ready", endpoint="drawing")
+        await self.rt.start("T4")
+        self.assertEqual(self.rt.handle["state"], "ready")
+        self.assertNotIn("ComfyUI", self.rt.execute.call_args.args[0])
+        self.assertTrue(self.rt.cu_ledger.summary()["scopes"]["upscale"]["active"])
+        self.rt._assignments = AsyncMock(side_effect=[[{"endpoint": "upscale"}], []])
+        self.rt._tun = AsyncMock(return_value={"token": "test"})
+        await self.rt.stop()
+        self.assertEqual(self.rt.handle["state"], "off")
+        self.assertEqual(Runtime(dict).handle["endpoint"], "drawing")
+        self.assertEqual(self.rt._tun.call_args.args[1], "/tun/m/unassign/upscale")
+
+    async def test_reject_shared_endpoint(self):
+        self.rt._tun_call.return_value["endpoint"] = "llm"
+        with self.assertRaises(AdapterError):
+            await self.rt.start("T4")
+        self.rt.execute.assert_not_called()
+        self.assertFalse(self.rt.handle.get("endpoint"))
+
+    async def test_shutdown_cancels_queue(self):
+        await self.rt.start("T4")
+
+        async def wait(job):
+            await asyncio.Event().wait()
+        self.rt.run_job = wait
+        folder = self.rt.data_dir / "uploads"
+        folder.mkdir(exist_ok=True)
+        (folder / "sample.mp4").touch()
+        for _ in range(2):
+            self.rt.submit(dict(source_video="sample.mp4", ncnn_model="realesr-animevideov3", scale=2, tile=128))
+        await asyncio.sleep(0)
+        await self.rt.shutdown_jobs()
+        self.assertEqual([j["status"] for j in self.db.list("upscale_jobs")], ["cancelled", "cancelled"])
+
+    async def test_target_resolution(self):
+        from colab.video_upscale import output_plan, MODELS
+        self.assertEqual(output_plan(720, 1280, MODELS[0], 2, 2160),
+                         (3, "scale=2160:3840:flags=lanczos,setsar=1"))
+        self.assertEqual(output_plan(854, 480, MODELS[1], 4, 1080),
+                         (4, "scale=1922:1080:flags=lanczos,setsar=1"))
+        await self.rt.start("T4")
+        with self.assertRaisesRegex(ValueError, "目标分辨率"):
+            self.rt.submit(dict(ncnn_model=MODELS[0], scale=2, tile=128, target_short=999))

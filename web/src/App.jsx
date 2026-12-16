@@ -3,6 +3,8 @@ import { Cpu, PenLine, Boxes, Images, Settings, Check, LogIn, Sparkles, ChevronD
 import { api, list, post, resetDemo } from './api';
 import { IconButton, ErrorBox, ErrorBoundary, Status, TaskStatus, TaskProgress, isTaskActive, taskStage } from './ui';
 import Machine from './pages/Machine';
+import VideoUpscale from './pages/VideoUpscale';
+import { ScanLine } from 'lucide-react';
 import LlmStudio from './pages/LlmStudio';
 import { videoPayload } from './h3Video';
 import { workflowParams, formatCu, normalizeTasksResponse, upsertTaskList, validTasks, taskTitle, h3VariantMeta, cleanModelName } from './taskData';
@@ -573,7 +575,7 @@ export default function App() {
       <main className={`page page-${page}`}>
         <header className="page-title">
           <div className="row" style={{ gap: '18px' }}>
-            <h1>{page === 'machine' ? '机器与额度' : page === 'llm' ? '大模型 LLM' : pages.find(p => p[0] === page)?.[1]}</h1>
+            <h1>{page === 'upscale' ? '视频超分' : page === 'machine' ? '机器与额度' : page === 'llm' ? '大模型 LLM' : pages.find(p => p[0] === page)?.[1]}</h1>
             <nav className="top-nav" aria-label="桌面导航">
               {pages.map(([id, label, Icon]) => (
                 <button
@@ -592,6 +594,11 @@ export default function App() {
           </div>
 
           <div className="title-right">
+            <button type="button" className={`gpu-entry upscale-entry ${page === 'upscale' ? 'active' : ''}`}
+              aria-label="视频超分" aria-current={page === 'upscale' ? 'page' : undefined}
+              onClick={() => navigate('upscale')}>
+              <ScanLine size={15} /><span>视频超分</span>
+            </button>
             <button
               className={`gpu-entry llm-entry ${page === 'llm' ? 'active' : ''} ${!llmRuntime?.state || llmRuntime.state === 'off' ? 'is-off' : ''}`.trim()}
               aria-label="LLM 大模型运行时管理"
@@ -620,6 +627,11 @@ export default function App() {
         <div hidden={page !== 'machine'}>
           <ErrorBoundary name="machine" title="机器与额度页面渲染异常">
             <Machine {...common} openSettings={() => setSettingsOpen(true)} />
+          </ErrorBoundary>
+        </div>
+        <div hidden={page !== 'upscale'}>
+          <ErrorBoundary name="upscale" title="视频超分页面渲染异常">
+            <VideoUpscale active={page === 'upscale'} navigate={navigate} settings={settings} openSettings={() => setSettingsOpen(true)} />
           </ErrorBoundary>
         </div>
         <div hidden={page !== 'llm'}>

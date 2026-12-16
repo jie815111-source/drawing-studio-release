@@ -397,6 +397,10 @@ class OAuth:
 
 
 class Runtime:
+    health_code = "import requests,json,subprocess\n_ports=[]\nfor _p in (8188,8189):\n try:\n  if requests.get(f'http://127.0.0.1:{_p}/system_stats',timeout=4).status_code==200: _ports.append(_p)\n except Exception: pass\nprint('DRAWING_HEALTH:'+json.dumps({'ok':8188 in _ports,'ports':_ports,'memory':subprocess.getoutput('nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits')}))"
+    state_filename = 'runtime.json'
+    service_name = 'ComfyUI'
+
     def __init__(
         self,
         settings,
@@ -413,7 +417,7 @@ class Runtime:
         self.scope = scope
         self.active_runtimes_provider = active_runtimes_provider
         self.oauth = OAuth(settings, 'colab')
-        self.path = Path(os.environ.get('DRAWING_DATA', str(ROOT / 'data'))) / 'runtime.json'
+        self.path = Path(os.environ.get('DRAWING_DATA', str(ROOT / 'data'))) / self.state_filename
         try:
             self.handle = json.loads(self.path.read_text(encoding='utf-8'))
         except FileNotFoundError:
@@ -689,6 +693,22 @@ class Runtime:
         self._save()
         return self._public()
 
+    async def _prepare_service(self, target_gpu):
+        await self._event('bootstrapping', '运行时已分配，安装完整ComfyUI')
+        code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')
+        config = {'cpu': target_gpu == 'CPU', 'comfy_ref': self.settings().get('comfy_ref', 'master'),
+                  'custom_nodes': self.settings().get('custom_nodes', []),
+                  'comfy_workers': int(self.settings().get('comfy_workers', 1))}
+        result = await self.execute(code + '\nbootstrap(' + repr(config) + ')', timeout=1800)
+        if result.get('executionError'):
+            raise AdapterError('ComfyUI初始化失败，请检查启动日志')
+        # Check actual hardware and HTTP readiness; never infer readiness from allocation.
+        probe = await self.execute("import json,requests,subprocess\nprint('DRAWING_READY:'+json.dumps({'comfy': requests.get('http://127.0.0.1:8188/system_stats',timeout=15).status_code == 200, 'gpu': subprocess.getoutput('nvidia-smi --query-gpu=name --format=csv,noheader')}))", timeout=30)
+        line = next((v for v in probe['stdout'].splitlines() if v.startswith('DRAWING_READY:')), None)
+        if probe.get('executionError') or not line or not json.loads(line[14:]).get('comfy'):
+            raise AdapterError('ComfyUI真实就绪探测失败')
+        self._save(actual_gpu=json.loads(line[14:]).get('gpu'), error=None, disconnected_at=None)
+
     async def start(
         self,
         gpu='G4',
@@ -828,6 +848,7 @@ class Runtime:
                                 new_rows = [
                                     a for a in live_rows
                                     if isinstance(a, dict) and a.get('endpoint') and a.get('endpoint') not in baseline_endpoints
+                                    and a.get('endpoint') not in self._protected_endpoint_set()
                                 ]
                                 if new_rows:
                                     matched_new = new_rows[0]
@@ -877,6 +898,8 @@ class Runtime:
                         await self._sleep(delay)
 
                 self._save(next_retry_at=None, current_target_gpu=target_gpu)
+                if assigned['endpoint'] in self._protected_endpoint_set():
+                    raise AdapterError('分配的实例已被其他工作台占用，请重新申请')
                 self._proxy(assigned)
                 if self.cu_ledger is not None:
                     self.cu_ledger.bind_endpoint(
@@ -886,20 +909,7 @@ class Runtime:
                         account_id=aid,
                         start_balance=start_balance,
                     )
-                await self._event('bootstrapping', '运行时已分配，安装完整ComfyUI')
-                code = (ROOT / 'colab' / 'bootstrap.py').read_text(encoding='utf-8')
-                config = {'cpu': target_gpu == 'CPU', 'comfy_ref': self.settings().get('comfy_ref', 'master'),
-                          'custom_nodes': self.settings().get('custom_nodes', []),
-                          'comfy_workers': int(self.settings().get('comfy_workers', 1))}
-                result = await self.execute(code + '\nbootstrap(' + repr(config) + ')', timeout=1800)
-                if result.get('executionError'):
-                    raise AdapterError('ComfyUI初始化失败，请检查启动日志')
-                # Check actual hardware and HTTP readiness; never infer readiness from allocation.
-                probe = await self.execute("import json,requests,subprocess\nprint('DRAWING_READY:'+json.dumps({'comfy': requests.get('http://127.0.0.1:8188/system_stats',timeout=15).status_code == 200, 'gpu': subprocess.getoutput('nvidia-smi --query-gpu=name --format=csv,noheader')}))", timeout=30)
-                line = next((v for v in probe['stdout'].splitlines() if v.startswith('DRAWING_READY:')), None)
-                if probe.get('executionError') or not line or not json.loads(line[14:]).get('comfy'):
-                    raise AdapterError('ComfyUI真实就绪探测失败')
-                self._save(actual_gpu=json.loads(line[14:]).get('gpu'), error=None, disconnected_at=None)
+                await self._prepare_service(target_gpu)
                 try:
                     await asyncio.wait_for(self.quota(force=True), timeout=8)
                 except Exception:
@@ -915,7 +925,7 @@ class Runtime:
                     stop_reason=None,
                     stop_trigger=None,
                 )
-                await self._event('ready', 'ComfyUI已就绪')
+                await self._event('ready', f'{self.service_name}已就绪')
                 return self._public()
             except BaseException as exc:
                 # Retain the owned endpoint so stop() can release after bootstrap failure.
@@ -1077,7 +1087,7 @@ class Runtime:
                         if self.handle.get('state') in {'ready', 'disconnected'} and not self.kernel_lock.locked() and time.monotonic() - self._health_checked > 30:
                             self._health_checked = time.monotonic()
                             try:
-                                code = "import requests,json,subprocess\n_ports=[]\nfor _p in (8188,8189):\n try:\n  if requests.get(f'http://127.0.0.1:{_p}/system_stats',timeout=4).status_code==200: _ports.append(_p)\n except Exception: pass\nprint('DRAWING_HEALTH:'+json.dumps({'ok':8188 in _ports,'ports':_ports,'memory':subprocess.getoutput('nvidia-smi --query-gpu=memory.used,memory.total --format=csv,noheader,nounits')}))"
+                                code = self.health_code
                                 result = await self.execute(code, timeout=20, activity=False)
                                 line = next((x[len('DRAWING_HEALTH:'):] for x in result['stdout'].splitlines() if x.startswith('DRAWING_HEALTH:')), None)
                                 health = json.loads(line) if line and not result.get('executionError') else {}
@@ -1086,8 +1096,8 @@ class Runtime:
                                 patch = {
                                     'state': 'ready' if health.get('ok') else 'error',
                                     'worker_ports': health.get('ports') or ([8188] if health.get('ok') else []),
-                                    'error': None if health.get('ok') else 'ComfyUI不可用，可重启进程',
-                                    'message': 'ComfyUI已就绪' if health.get('ok') else 'ComfyUI不可用，可重启进程',
+                                    'error': None if health.get('ok') else f'{self.service_name}不可用，请检查运行时',
+                                    'message': f'{self.service_name}已就绪' if health.get('ok') else f'{self.service_name}不可用，请检查运行时',
                                     'disconnected_at': None,
                                 }
                                 if health.get('ok') and (self.handle.get('state') != 'ready' or not self.handle.get('ready_at')):

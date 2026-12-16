@@ -44,7 +44,7 @@ if not initial:
         print(f'[Drawing Studio] 初始管理员密码 (data/admin-password): {password}', flush=True)
 auth = Auth(db)
 listeners = set()
-runtime = llm_runtime = cu_ledger = drive = comfy = workflows = tasks = gallery = oauth_flows = model_downloader = None
+runtime = llm_runtime = upscale_runtime = cu_ledger = drive = comfy = workflows = tasks = gallery = oauth_flows = model_downloader = None
 background = set()
 log = logging.getLogger(__name__)
 last_sync_activity = 0.0
@@ -57,7 +57,7 @@ def _active_runtimes_snapshot():
         'downloading_binary', 'downloading_model', 'starting_llm',
         'syncing', 'starting', 'starting_comfy', 'ready',
     }
-    for sc, rt in (('image', runtime), ('llm', llm_runtime)):
+    for sc, rt in (('image', runtime), ('llm', llm_runtime), ('upscale', upscale_runtime)):
         if rt is None:
             continue
         h = getattr(rt, 'handle', None) or {}
@@ -75,18 +75,16 @@ def _active_runtimes_snapshot():
     return rows
 
 
+def _other_endpoints(*machines):
+    return [rt.handle['endpoint'] for rt in machines if rt and getattr(rt, 'handle', {}).get('endpoint')]
+
+
 def _protected_for_image():
-    if llm_runtime is None:
-        return []
-    ep = (getattr(llm_runtime, 'handle', None) or {}).get('endpoint')
-    return [ep] if ep else []
+    return _other_endpoints(llm_runtime, upscale_runtime)
 
 
 def _protected_for_llm():
-    if runtime is None:
-        return []
-    ep = (getattr(runtime, 'handle', None) or {}).get('endpoint')
-    return [ep] if ep else []
+    return _other_endpoints(runtime, upscale_runtime)
 
 
 def _touch_runtime_activity(at=None, *, sync=False):
@@ -182,7 +180,7 @@ def spawn(coroutine):
 
 @asynccontextmanager
 async def lifespan(app):
-    global runtime, llm_runtime, cu_ledger, drive, comfy, workflows, tasks, gallery, oauth_flows, model_downloader
+    global runtime, llm_runtime, upscale_runtime, cu_ledger, drive, comfy, workflows, tasks, gallery, oauth_flows, model_downloader
     from .cu_accounting import CuLedger
     from .llm_runtime import LlmRuntime
     from .runtime import Runtime
@@ -219,6 +217,12 @@ async def lifespan(app):
     if sync_res['added']:
         log.info('Synced %d bundled workflow preset(s): %s', len(sync_res['added']), ', '.join(sync_res['added']))
     gallery = Gallery(db, drive, DATA, settings=settings)
+    from .upscale_runtime import UpscaleRuntime
+    upscale_runtime = UpscaleRuntime(
+        settings, db, gallery, drive, DATA, cu_ledger=cu_ledger,
+        protected_endpoints=lambda: _other_endpoints(runtime, llm_runtime),
+        active_runtimes_provider=_active_runtimes_snapshot,
+    )
     oauth_flows = OAuthFlowManager(runtime, drive)
     model_downloader = DriveModelDownloader(
         db,
@@ -234,6 +238,7 @@ async def lifespan(app):
     watchdog = spawn(idle_watchdog())
     yield
     watchdog.cancel()
+    await upscale_runtime.shutdown_jobs()
     if model_downloader is not None:
         await model_downloader.shutdown()
     for task in tuple(sync_tasks.values()):
@@ -644,6 +649,10 @@ async def oauth_delete_colab_account(account_id: str, request: Request):
     bound = (getattr(runtime, 'handle', None) or {}).get('colab_account') if runtime else None
     if _is_runtime_active_for_account_switch() and bound == target:
         raise HTTPException(409, '该 Colab 账号正在运行或抢卡中，请先关机或停止抢卡后再删除')
+    if upscale_runtime and upscale_runtime.handle.get('colab_account') == target and (
+        upscale_runtime.handle.get('endpoint') or upscale_runtime.handle.get('state') in ('allocating', 'allocation_unknown', 'waiting_for_capacity')
+    ):
+        raise HTTPException(409, '该账号正在用于视频超分，请先关闭超分机器')
     llm_bound = (getattr(llm_runtime, 'handle', None) or {}).get('colab_account') if llm_runtime else None
     if _is_llm_runtime_active_for_account_switch() and llm_bound == target:
         raise HTTPException(409, '该 Colab 账号正在运行大模型或抢卡中，请先关闭大模型后再删除')
@@ -967,12 +976,78 @@ async def idle_watchdog():
     while True:
         try:
             await asyncio.sleep(30)
+            if upscale_runtime:
+                await upscale_runtime.idle_tick()
             await idle_watchdog_tick()
             await llm_idle_watchdog_tick()
         except asyncio.CancelledError:
             raise
         except Exception:
             log.exception('Idle watchdog tick failed')
+
+
+@app.get('/api/upscale/runtime')
+async def upscale_status():
+    state = await upscale_runtime.status()
+    state.pop('comfy_url', None)
+    state.pop('worker_ports', None)
+    jobs = db.list('upscale_jobs')
+    state['jobs'] = [job for job in jobs if job['status'] in ('running', 'queued')]
+    state['jobs'].extend([job for job in jobs if job['status'] not in ('running', 'queued')][:30])
+    state['idle_minutes'] = upscale_runtime.handle.get('idle_minutes', 30)
+    return state
+
+
+@app.get('/api/upscale/gpus')
+async def upscale_gpus(account_id: str):
+    return await upscale_runtime.gpus(account_id=account_id)
+
+
+@app.post('/api/upscale/start', status_code=202)
+async def upscale_start(request: Request):
+    from .runtime import GPU_VRAM_GB
+    body = await request.json()
+    gpu = body.get('gpu', 'T4')
+    account = body.get('account_id')
+    idle = body.get('idle_minutes', 30)
+    if not isinstance(gpu, str) or gpu not in GPU_VRAM_GB or idle not in (10, 30, 60, 120):
+        raise HTTPException(400, '请检查 GPU 和空闲关机时间')
+    try:
+        accepted = upscale_runtime.reserve_start(gpu, account_id=account, auto_retry=False)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+    upscale_runtime._save(idle_minutes=idle)
+    spawn(upscale_runtime.start(gpu, reserved=True, account_id=account, auto_retry=False))
+    return accepted
+
+
+@app.post('/api/upscale/stop')
+async def upscale_stop():
+    return await upscale_runtime.stop(reason='手动关闭超分机器')
+
+
+@app.post('/api/upscale/jobs', status_code=202)
+async def submit_upscale(request: Request):
+    try:
+        return upscale_runtime.submit(await request.json())
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from None
+    except RuntimeError as exc:
+        raise HTTPException(409, str(exc)) from None
+
+
+@app.post('/api/upscale/jobs/{ident}/cancel')
+async def cancel_upscale(ident: str):
+    job = db.get('upscale_jobs', ident)
+    if not job:
+        raise HTTPException(404, '超分任务不存在')
+    if job['status'] == 'queued':
+        return upscale_runtime.update(ident, status='cancelled')
+    if job['status'] == 'running' and upscale_runtime.current:
+        upscale_runtime.current.cancel()
+    return job
 
 
 @app.get('/api/llm/presets')
